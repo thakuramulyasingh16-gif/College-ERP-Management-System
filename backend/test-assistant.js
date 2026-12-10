@@ -258,6 +258,7 @@ const {
   buildSystemPrompt,
 } = require('./services/assistant/systemPrompt');
 const {
+  LlmProviderError,
   runAssistantChat,
 } = require('./services/assistant/llmClient');
 
@@ -689,6 +690,49 @@ async function runTests() {
     assert.strictEqual(resSummary.entries[0].grade, undefined);
     assert.strictEqual(resSummary.entries[0].passed, undefined);
     pass('Results summary does not invent grades or pass marks');
+
+    // 12. 401 response logs safe diagnostics (status 401) and never leaks API key
+    const loggedErrors = [];
+    const originalConsoleError = console.error;
+    console.error = (...args) => {
+      loggedErrors.push(args.map((a) => (typeof a === 'string' ? a : JSON.stringify(a))).join(' '));
+    };
+    try {
+      const geminiErrorBody = JSON.stringify({
+        error: {
+          code: 401,
+          message: `API key not valid. Echoed: ${process.env.LLM_API_KEY}`,
+          status: 'INVALID_ARGUMENT',
+          details: [{ reason: 'API_KEY_INVALID' }],
+        },
+      });
+      await assert.rejects(
+        () =>
+          runAssistantChat({
+            systemPrompt: buildSystemPrompt(),
+            messages: [{ role: 'user', text: 'USER_PRIVATE_PROMPT_SHOULD_NOT_LOG' }],
+            tools: TOOL_DECLARATIONS,
+            executeTool: async () => '{}',
+            fetchFn: async () => ({
+              ok: false,
+              status: 401,
+              async text() {
+                return geminiErrorBody;
+              },
+            }),
+          }),
+        (err) => err instanceof LlmProviderError && err.status === 503
+      );
+      assert.strictEqual(loggedErrors.length, 1);
+      const logLine = loggedErrors[0];
+      assert(logLine.includes('401'), 'Expected diagnostic log to include status 401');
+      assert(logLine.includes('API_KEY_INVALID'), 'Expected diagnostic log to include Google error reason');
+      assert(!logLine.includes(process.env.LLM_API_KEY), 'Diagnostic log must NOT contain the API key');
+      assert(!logLine.includes('USER_PRIVATE_PROMPT_SHOULD_NOT_LOG'), 'Diagnostic log must NOT contain user message text');
+    } finally {
+      console.error = originalConsoleError;
+    }
+    pass('401 provider response logs status 401 diagnostics without leaking API key or user text');
 
     console.log(`\nALL ${passed} ASSISTANT TEST SUITES PASSED!`);
     process.exit(0);
