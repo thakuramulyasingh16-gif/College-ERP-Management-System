@@ -66,7 +66,24 @@ function toAnthropicTools(toolDeclarations) {
   }));
 }
 
-async function postJson(url, headers, body, signal, fetchFn) {
+function redactSecrets(text, headers) {
+  let out = String(text || '').slice(0, 2000);
+  if (headers && typeof headers === 'object') {
+    for (const keyName of ['x-goog-api-key', 'x-api-key', 'authorization', 'Authorization']) {
+      const secret = headers[keyName];
+      if (typeof secret === 'string' && secret.length >= 4) {
+        out = out.split(secret).join('[REDACTED]');
+      }
+    }
+  }
+  const envKey = String(process.env.LLM_API_KEY || '').trim();
+  if (envKey.length >= 4) {
+    out = out.split(envKey).join('[REDACTED]');
+  }
+  return out;
+}
+
+async function postJson(url, headers, body, signal, fetchFn, { provider = '', model = '' } = {}) {
   let response;
   try {
     response = await fetchFn(url, {
@@ -76,10 +93,39 @@ async function postJson(url, headers, body, signal, fetchFn) {
       signal,
     });
   } catch (err) {
+    console.error(
+      JSON.stringify({
+        event: 'assistant_provider_error',
+        provider,
+        model,
+        kind: 'network',
+        errorName: err && err.name ? String(err.name) : 'Error',
+        errorMessage: redactSecrets(err && err.message ? err.message : String(err || ''), headers).slice(0, 500),
+      })
+    );
     throw new LlmProviderError('The AI study assistant is temporarily unavailable. Please try again in a moment.');
   }
 
   if (!response.ok) {
+    let bodySnippet = '';
+    try {
+      if (typeof response.text === 'function') {
+        const rawText = await response.text();
+        bodySnippet = redactSecrets(rawText, headers).slice(0, 500);
+      }
+    } catch {
+      bodySnippet = '';
+    }
+    console.error(
+      JSON.stringify({
+        event: 'assistant_provider_error',
+        provider,
+        model,
+        kind: 'http',
+        status: response.status,
+        bodySnippet,
+      })
+    );
     throw new LlmProviderError('The AI study assistant is temporarily unavailable. Please try again later.');
   }
 
@@ -134,7 +180,7 @@ async function runGeminiLoop({
       payload.tools = geminiTools;
     }
 
-    const data = await postJson(url, headers, payload, signal, fetchFn);
+    const data = await postJson(url, headers, payload, signal, fetchFn, { provider: 'gemini', model });
     if (data.usageMetadata) {
       inputTokens += Number(data.usageMetadata.promptTokenCount || 0);
       outputTokens += Number(data.usageMetadata.candidatesTokenCount || 0);
@@ -238,7 +284,7 @@ async function runAnthropicLoop({
       payload.tools = anthropicTools;
     }
 
-    const data = await postJson(url, headers, payload, signal, fetchFn);
+    const data = await postJson(url, headers, payload, signal, fetchFn, { provider: 'anthropic', model });
     if (data.usage) {
       inputTokens += Number(data.usage.input_tokens || 0);
       outputTokens += Number(data.usage.output_tokens || 0);
